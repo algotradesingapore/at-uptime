@@ -1,0 +1,41 @@
+name: Outside uptime check (algotrade.ltd) - checker 2 of 2
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: read
+  id-token: write   # GitHub OIDC token proves to our server that the report comes from this repo; no stored secret
+
+concurrency:
+  group: extmon
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      N2_URL: "https://n2.algotrade.ltd/em4421cc019aa5f44c1f06c9cc"
+      UA: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36 AlgoTrade-ExtMon/gh"
+    steps:
+      - name: Check algotrade.ltd from outside and report
+        run: |
+          chk() { b=$(mktemp); c=$(curl -s -m 20 -A "$UA" -H 'Cache-Control: no-cache' -o "$b" -w '%{http_code}' "$2" || echo 000)
+                  if [ "$c" = "$3" ] && grep -q "$4" "$b"; then echo "$1:ok:$c"; else echo "$1:BAD:$c"; fi; rm -f "$b"; }
+          R1=$(chk home  https://algotrade.ltd/             200 'AlgoTrade')
+          R2=$(chk feed  https://algotrade.ltd/api/feed.php 405 '"error"')
+          R3=$(chk login https://algotrade.ltd/account/     200 'password')
+          echo "$R1 $R2 $R3"
+          BAD=$(printf '%s\n' "$R1" "$R2" "$R3" | grep ':BAD:' | sed 's/:BAD:/=/' | paste -sd, -)
+          OK=true; [ -n "$BAD" ] && OK=false
+          TOK=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=algotrade-extmon" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          RESP=$(curl -s -m 20 -X POST -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+            -d "{\"ok\":$OK,\"bad\":\"$BAD\",\"every\":5,\"res\":[\"$R1\",\"$R2\",\"$R3\"]}" "$N2_URL" -w ' http=%{http_code}')
+          echo "n2 reply: $RESP"
+          echo "$RESP" | grep -q ' http=200' || { echo "::error::cannot report to n2 (n2 down or auth failed)"; exit 1; }
+          AGE=$(echo "$RESP" | sed -n 's/.*"n2_age":\([0-9]*\).*/\1/p')
+          [ -n "$AGE" ] && [ "$AGE" -le 900 ] || { echo "::error::n2 checker silent for ${AGE:-?} s (> 15 min)"; exit 1; }
+          echo "done: ok=$OK, n2 checker age ${AGE}s"
